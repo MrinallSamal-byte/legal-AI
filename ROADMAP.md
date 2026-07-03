@@ -11,13 +11,44 @@ developer and the current codebase.
 
 ## Where things stand today
 
-Working and tested: auth (JWT + refresh), tiered quotas, cost-aware model routing, the
-Researcher→Drafter→Verifier reasoning pipeline, real retrieval over a small public-domain
-corpus, provider adapters (key-ready), a single-page web app, rate limiting, structured
-logging, Docker. The honest gaps: it answers via a mock until a key is added, the corpus
-is tiny, billing is a stub, and there's no streaming, document upload, or account/admin UX.
+Working and tested: auth (JWT + refresh), tiered quotas plus a per-tier daily cost cap,
+cost-aware model routing with a genuinely independent verifier, the
+Researcher→Drafter→Verifier reasoning pipeline, real retrieval over a growing public-domain
+corpus (constitutional text + real case law, with a working ingestion pipeline to add more),
+provider adapters with real model ids (key-ready), a single-page web app with conversation
+history (load/continue/rename/delete) and a citation viewer, real Stripe billing
+(checkout + portal + webhook) alongside the dev stub, per-question jurisdiction override,
+rate limiting (in-memory or Redis-backed), structured logging, Docker. The honest gaps: it
+answers via a mock until a key is added, the corpus is still modest, real billing needs your
+own Stripe account, and there's no document upload or admin UX yet.
 
 The phases below close those gaps in the order a user feels them.
+
+---
+
+## Recently shipped
+
+**External audit pass (July 2026):** the `passlib`/`bcrypt` dependency conflict that broke
+registration on a clean install, a free-tier quota race exploitable via concurrent requests,
+a password-validation logic bug (symbol-only passwords were accepted), and the
+password-reset/email-verification links, which 404'd end-to-end despite passing their API
+tests (routes + frontend token handling added). `/billing/upgrade` closed by default
+(`BILLING_STUB_ENABLED=false`). Streaming shipped for the live-provider path.
+
+**Third pass (July 2026, same month) - a "make it production ready" pass**, verified against
+a real Python 3.11 environment and a real browser rather than just read: fixed a bug where
+the verifier could end up checking the drafter's own output (defeating independent
+verification), added a per-tier daily spend cap, closed an `X-Forwarded-For` spoofing gap in
+the rate limiter, added an optional Redis-backed rate limiter, stopped retrying non-transient
+API errors, added startup validation for `LLM_PROVIDER=live`, replaced every placeholder
+model id with a real current one (checked against official pricing docs), shipped real
+Stripe billing (Checkout + portal + webhook), added conversation rename/delete and
+per-question jurisdiction override (both verified in a real browser), parallelized live
+government-source queries (up to 9x latency cut), and fixed two real bugs in the
+CourtListener ingestion script that made it silently fetch zero opinions on every run - then
+actually ran it, growing the corpus from 15 provisions to 71 real chunks. Full detail in
+AUDIT.md's third-pass section; item 3 below (corpus expansion) and item 7 (jurisdiction
+override) have partly shipped as a result - see their notes.
 
 ---
 
@@ -30,35 +61,48 @@ Goal: a new user asks a real question and gets a fast, believable, well-presente
    Run a few dozen real questions and read the outputs. *User value:* the product actually
    reasons instead of returning placeholder text.
 
-2. **Streaming responses** *(M)*
-   Stream the drafter's answer token-by-token (SSE or chunked) instead of a 10–30s spinner.
+2. **Streaming responses** *(M) — ✅ shipped for `LLM_PROVIDER=live`*
+   Real provider-level SSE token streaming now lands for the drafter's answer when using a
+   live model (Anthropic/OpenAI/Google), instead of generating the full answer first and
+   chunking it after the fact. To keep JSON-mode streaming safe to parse mid-flight, the
+   drafter's answer field is extracted incrementally from the stream (reasoning and
+   cited_ids still come from the completed JSON once the call finishes, unchanged). The mock
+   provider (default/demo mode) still simulates a typing cadence, since there's no real
+   generation to stream from. *Recommend testing against a real API key before relying on
+   this in production* — it's covered by mocked-SSE tests for all three providers, but
+   hasn't been exercised against the real Anthropic/OpenAI/Google streaming endpoints.
    *User value:* perceived speed is the single biggest factor in whether a chat feels alive.
-   The verifier verdict and citations attach when the stream completes.
+   The verifier verdict and citations still attach when the stream completes, unchanged.
 
-3. **Expand the corpus to something useful** *(M–L)*
-   Ingest a meaningful slice of real law for one or two jurisdictions: federal + your launch
-   state's statutes and key case law via the CourtListener script, plus public regulations.
-   *User value:* answers stop being limited to constitutional basics. This is the core of the
-   "real things, no lies" promise — coverage is what makes grounding actually helpful.
+3. **Expand the corpus to something useful** *(M–L) — ⚠ pipeline shipped, coverage still small*
+   The ingestion script (`scripts/ingest_courtlistener.py`) had two silent bugs that made it
+   fetch zero opinions on every run - now fixed and actually run: the corpus has grown from
+   15 constitutional provisions to 71 chunks including real search-and-seizure and
+   landlord-tenant case law. Still needs a lot more queries/pages run for your actual launch
+   jurisdiction(s), plus GovInfo/Federal Register coverage and a legal review of what's
+   actually included. *User value:* answers stop being limited to constitutional basics.
 
 4. **Better retrieval quality** *(M)*
    Switch `EMBEDDINGS_BACKEND` to `sentence_transformers` (or a provider embedder), add a
    reranking pass, and tune chunk size. *User value:* the right authority surfaces for
    nuanced questions, not just keyword overlaps.
 
-5. **Citation viewer** *(S–M)*
+5. **Citation viewer** *(S–M) — ✅ shipped*
    Click a citation → side panel shows the exact retrieved passage with the matched text
-   highlighted, plus the source link and effective date. *User value:* users can verify
-   the answer themselves in two seconds — this is what earns trust in a legal tool.
+   highlighted, plus the source link and effective date. Verified working in a real browser.
+   *User value:* users can verify the answer themselves in two seconds.
 
-6. **Conversation history that works** *(S)*
-   Wire the existing `conversations`/`messages` tables into the sidebar: load a past thread,
-   continue it, rename, delete. *User value:* people return to prior research; losing it is a
-   dealbreaker.
+6. **Conversation history that works** *(S) — ✅ shipped*
+   The sidebar loads a past thread and continues it; rename and delete (`PATCH`/`DELETE
+   /chat/conversations/{id}`) were the missing half and now exist too, with hover-revealed
+   icons in the sidebar. Verified end-to-end in a real browser. *User value:* people return
+   to prior research; losing it is a dealbreaker.
 
-7. **Jurisdiction onboarding + per-question override** *(S)*
-   A first-run step that sets jurisdiction, and a selector on each question. *User value:*
-   law is jurisdiction-specific; getting this wrong makes answers misleading.
+7. **Jurisdiction onboarding + per-question override** *(S) — ✅ shipped*
+   The signup-time jurisdiction selector already existed; the per-question override (an
+   optional `jurisdiction` field on `/chat/ask` plus a topbar selector) was the missing half
+   and now exists too, verified in a real browser. *User value:* law is jurisdiction-specific;
+   getting this wrong makes answers misleading.
 
 ---
 
@@ -98,18 +142,31 @@ Goal: reasons to come back, and the workflows lawyers/laypeople actually need.
 
 ## Phase 3 — Monetization, accounts, and trust at scale
 
-14. **Real billing (Stripe)** *(M)*
-    Replace the `/upgrade` stub with Checkout + webhooks that set the tier only on verified
-    payment; add a billing portal (update card, cancel, invoices) and proration. *User value:*
-    a real upgrade path; *business value:* revenue.
+14. **Real billing (Stripe)** *(M) — ✅ shipped, needs your own Stripe account to activate*
+    `/billing/checkout` (Checkout Session), `/billing/portal` (self-service update
+    card/cancel), and `/billing/webhook` (signature-verified, keeps `Subscription.tier` in
+    sync with `checkout.session.completed` and `customer.subscription.updated|deleted`) all
+    exist and are tested against a mocked Stripe SDK. The old `/upgrade` stub is untouched
+    for local demo use. What's still on you: create the Stripe products/prices, set
+    `STRIPE_SECRET_KEY`/`STRIPE_WEBHOOK_SECRET`/`STRIPE_PRICE_PLUS`/`STRIPE_PRICE_PRO`, and
+    register the webhook endpoint in the Stripe dashboard. Proration is handled by Stripe's
+    subscription defaults; invoices are visible via the customer portal. *User value:* a real
+    upgrade path; *business value:* revenue.
 
-15. **Usage transparency** *(S)*
-    Show remaining uses, reset time, and (for paid) a running cost/usage view. *User value:*
-    no surprise paywalls; people trust limits they can see.
+15. **Usage transparency** *(S) — ⚠ quota shown, cost cap not yet surfaced*
+    Remaining request quota and reset time are shown in the sidebar meter. A per-tier daily
+    USD spend cap now exists server-side (independent of the request quota - see AUDIT.md
+    T2) but isn't yet surfaced in the UI; the 402 error message states the cap when hit, but
+    there's no "spent $X of $Y today" indicator ahead of time. *User value:* no surprise
+    paywalls; people trust limits they can see.
 
-16. **Email + verification + password reset** *(M)*
-    Verify email on signup, password reset by email, optional 2FA. *User value:* table-stakes
-    account safety; *business value:* reduces fraud and free-tier abuse.
+16. **Email + verification + password reset** *(M) — ✅ backend + end-to-end flow shipped*
+    Verify email on signup, password reset by email, optional 2FA. The API and the actual
+    clickable email links (routing + frontend forms) both work now; 2FA is still open.
+    `REQUIRE_EMAIL_VERIFICATION` can now actually gate `/chat/ask` on `email_verified` being
+    true - off by default since the default `EMAIL_BACKEND=console` can't deliver a real
+    email yet; turn it on once SMTP is configured. *User value:* table-stakes account safety;
+    *business value:* reduces fraud and free-tier abuse.
 
 17. **Team / org accounts** *(L, if B2B)*
     Shared workspaces, seats, role-based access, centralized billing. *User value:* law firms
@@ -154,27 +211,34 @@ Goal: reasons to come back, and the workflows lawyers/laypeople actually need.
 
 ## Cross-cutting (do continuously, not as one phase)
 
-- **Security:** secrets in a manager (not `.env` in prod), HTTPS/HSTS, rate-limit auth
-  endpoints harder, audit log for data access, encrypt sensitive content at rest, data
-  export + deletion (GDPR/CCPA). *Legal content is sensitive — this is non-negotiable.*
+- **Security:** secrets in a manager (not `.env` in prod), HTTPS/HSTS (shipped), rate-limit
+  auth endpoints harder (still just the global limit - open), audit log for data access,
+  encrypt sensitive content at rest, data export + deletion (GDPR/CCPA, shipped). *Legal
+  content is sensitive — this is non-negotiable.*
 - **Reliability/observability:** error tracking (Sentry), request tracing, per-request cost
   and latency dashboards, alerting on verifier-reject and abstention spikes.
 - **Data infra:** move SQLite → Postgres, the numpy store → pgvector/Qdrant when the corpus
-  grows; add DB migrations (Alembic); cache embeddings.
+  grows; add DB migrations (Alembic, shipped); cache embeddings.
 - **Compliance review:** have a lawyer review disclaimers, unauthorized-practice-of-law
   boundaries per jurisdiction, and your data-handling/retention policy **before** public
-  launch. This gates go-live, not a "later" item.
-- **Cost controls:** per-user spend caps, prompt/response caching for common questions,
-  cheaper-model-first with escalation only when the verifier rejects.
+  launch. This gates go-live, not a "later" item - it is explicitly out of scope for an AI
+  coding assistant to perform.
+- **Cost controls:** per-user spend caps — *shipped* (`*_TIER_COST_CAP_USD`, enforced
+  alongside the request quota); prompt/response caching for common questions and
+  cheaper-model-first-with-escalation (the latter already exists via `escalate()`) are still
+  open.
 
 ---
 
 ## Suggested first sprint (2 weeks, maximum user-visible payoff)
 
-If you want the fastest path from "demo" to "people would actually use this":
+Items 5, 6, and 7 (citation viewer, conversation history, jurisdiction override) shipped in
+the third audit pass. What's left to actually go live:
 
-1. Real model on (1) → 2. Streaming (2) → 3. Citation viewer (5) → 4. Conversation history
-   (6) → 5. Jurisdiction onboarding (7) → 6. Start corpus expansion for one jurisdiction (3).
+1. Real model on (1) — add your API key(s), set `LLM_PROVIDER=live` → 2. Smoke-test
+   streaming (2) against the real endpoint (only mocked-SSE tested so far) → 3. Wire your
+   Stripe account into the now-shipped billing code (14) → 4. Keep expanding the corpus (3) —
+   the pipeline works now, it just needs more ingestion runs for your jurisdiction.
 
 That sequence makes the very first session fast, believable, verifiable, and persistent —
 the four things that decide whether someone comes back. Everything else builds on it.
@@ -185,8 +249,8 @@ the four things that decide whether someone comes back. Everything else builds o
 
 | Priority | Items | Why |
 |---|---|---|
-| **Now** | 1, 2, 5, 6, 7 | The first session has to feel fast, trustworthy, and not throwaway. |
-| **Next** | 3, 4, 8, 11 | Real coverage + the document use case = genuine daily utility. |
-| **Then** | 14, 15, 16, 19 | Charge money safely, and measure correctness. |
+| **Now** | 1, 2, 3, 14 | Your own credentials (LLM keys, Stripe) are the only thing left blocking a real launch on items 5/6/7/14; corpus coverage (3) is the other real gap. |
+| **Next** | 4, 8, 11, 15 | Real coverage + the document use case = genuine daily utility; surface the new cost cap in the UI. |
+| **Then** | 16 (2FA), 19 | 2FA and measuring correctness. |
 | **Later** | 9, 10, 12, 13, 17, 20–24 | Depth, differentiation, reach. |
 | **Always** | Security, observability, compliance | Sensitive data + legal domain = continuous, not optional. |

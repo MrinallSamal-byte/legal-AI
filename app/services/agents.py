@@ -8,7 +8,7 @@ from ..config import MODEL_REGISTRY
 from ..logging_config import get_logger
 from ..safety import DISCLAIMER
 from ..rag.retriever import GroundedFact, get_retriever, is_grounded
-from .llm_providers import BaseProvider, extract_json
+from .llm_providers import BaseProvider, JSONStringFieldStream, extract_json
 from .model_router import escalate, pick_model
 
 log = get_logger("lexa.agents")
@@ -106,7 +106,6 @@ def pipeline_events(provider: BaseProvider, question: str, jurisdiction: str,
         for f in retriever.retrieve(q, jurisdiction, k=4):
             if f.id not in best or f.score > best[f.id].score:
                 best[f.id] = f
-    # Live, real-time government/public legal sources (if enabled).
     from ..rag.live_sources import enabled_source_names
     live_names = enabled_source_names()
     if live_names:
@@ -141,12 +140,39 @@ def pipeline_events(provider: BaseProvider, question: str, jurisdiction: str,
     for attempt in range(MAX_REPAIRS + 1):
         yield "status", {"stage": "drafting",
                          "label": "Drafting" if attempt == 0 else "Revising with reviewer notes"}
-        d = extract_json(call(current_model, DRAFTER_SYS,
-            f"Question: {question}\nJurisdiction: {jurisdiction}\n\nGROUNDED FACTS:\n{blob}\n\n"
-            f"Reviewer notes to address: {notes or 'none'}").text)
+        if attempt > 0:
+            # A prior attempt already streamed live and got rejected/needs
+            # revision - tell the client to discard what it showed and start
+            # the visible answer over for this attempt.
+            yield "token_reset", {}
+
+        draft_usage: dict = {}
+        field_stream = JSONStringFieldStream("answer")
+        raw_chunks: list[str] = []
+        for delta in provider.complete_stream(
+                current_model, DRAFTER_SYS,
+                f"Question: {question}\nJurisdiction: {jurisdiction}\n\nGROUNDED FACTS:\n{blob}\n\n"
+                f"Reviewer notes to address: {notes or 'none'}", draft_usage):
+            raw_chunks.append(delta)
+            visible = field_stream.feed(delta)
+            if visible:
+                yield "token", {"text": visible}
+        tin += draft_usage.get("tokens_in", 0)
+        tout += draft_usage.get("tokens_out", 0)
+        cost += _cost(current_model, draft_usage.get("tokens_in", 0), draft_usage.get("tokens_out", 0))
+
+        d = extract_json("".join(raw_chunks))
         draft = d
         reasoning = d.get("reasoning", "")
         trace.append(f"drafter[{attempt}] model={current_model} cited={d.get('cited_ids', [])}")
+
+        # Safety net: the authoritative parse of the complete response always
+        # wins. If the incremental extractor ever fell behind (e.g. the model
+        # didn't follow the expected JSON shape), catch the user up here
+        # rather than silently showing a truncated answer.
+        full_answer = d.get("answer", "") or ""
+        if len(full_answer) > field_stream.revealed_length:
+            yield "token", {"text": full_answer[field_stream.revealed_length:]}
 
         claimed = [i for i in d.get("cited_ids", []) if i in by_id]
 
@@ -171,14 +197,17 @@ def pipeline_events(provider: BaseProvider, question: str, jurisdiction: str,
              for i in draft.get("cited_ids", []) if i in by_id]
 
     answer_text = draft.get("answer", "")
+    suffix = "\n\n" + DISCLAIMER
     if verdict != "approve":
-        answer_text = ("[Low confidence - the verifier could not fully confirm this answer "
-                       "against sources; treat it as a starting point only]\n\n" + answer_text)
-    answer_text = (answer_text or "").strip() + "\n\n" + DISCLAIMER
-
-    yield "status", {"stage": "answering", "label": "Writing the answer"}
-    for ch in _chunk_for_stream(answer_text):
-        yield "token", {"text": ch}
+        # Confidence can only be known once verification finishes, which is
+        # necessarily after the answer has already streamed live - so this
+        # caveat now appears after the answer rather than before it (it used
+        # to be a prefix, back when the full text was assembled before
+        # anything was shown to the user).
+        suffix = ("\n\n[Low confidence - the verifier could not fully confirm this answer "
+                 "against sources; treat it as a starting point only]" + suffix)
+    yield "token", {"text": suffix}
+    answer_text = (answer_text or "").strip() + suffix
 
     yield "result", PipelineResult(
         answer=answer_text, citations=cited, verdict=verdict, model_used=current_model,

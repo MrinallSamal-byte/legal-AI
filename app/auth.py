@@ -31,7 +31,7 @@ def validate_password(p: str) -> str | None:
         return f"Password must be at least {settings.min_password_length} characters."
     if len(p.encode("utf-8")) > settings.max_password_length:
         return f"Password must be at most {settings.max_password_length} bytes."
-    if p.isalpha() or p.isdigit():
+    if not (any(c.isalpha() for c in p) and any(c.isdigit() for c in p)):
         return "Password must include both letters and numbers."
     return None
 

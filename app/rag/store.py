@@ -57,6 +57,30 @@ class NumpyVectorStore:
         self.records = records
         self.save()
 
+    def append(self, vectors: np.ndarray, records: list[Record]) -> None:
+        """Merge into whatever's already in the store: a record whose id is already
+        present is overwritten in place (so re-running the same ingestion is
+        idempotent instead of duplicating), everything else is added."""
+        vectors = vectors.astype(np.float32)
+        if self.vectors is None or len(self.records) == 0:
+            self.vectors, self.records = vectors, list(records)
+            self.save()
+            return
+        by_id = {r.id: i for i, r in enumerate(self.records)}
+        new_vecs, new_recs = [], []
+        for rec, vec in zip(records, vectors):
+            if rec.id in by_id:
+                idx = by_id[rec.id]
+                self.records[idx] = rec
+                self.vectors[idx] = vec
+            else:
+                new_recs.append(rec)
+                new_vecs.append(vec)
+        if new_recs:
+            self.records.extend(new_recs)
+            self.vectors = np.vstack([self.vectors, np.array(new_vecs, dtype=np.float32)])
+        self.save()
+
     def search(self, query_vec: np.ndarray, k: int = 4) -> list[tuple[Record, float]]:
         if self.vectors is None or len(self.records) == 0:
             return []

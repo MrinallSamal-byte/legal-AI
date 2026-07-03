@@ -114,6 +114,10 @@ store for offline retrieval.
 
 No API keys needed — uses the mock provider and an offline embedder.
 
+Requires **Python 3.11** (matches the Dockerfile and CI) - a newer system Python can fail to
+install `numpy` at all (no prebuilt wheel, no compiler to build one from source). On
+Windows: `winget install --id Python.Python.3.11 -e`, then `py -3.11 -m venv .venv`.
+
 ```bash
 python -m venv .venv && source .venv/bin/activate     # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
@@ -149,8 +153,10 @@ LIVE_SOURCES_ENABLED=true
 LIVE_SOURCES=federal_register,courtlistener
 ```
 
-Then set the model ids you actually want in `app/config.py` → `MODEL_REGISTRY` (the shipped
-ids are placeholders that change over time).
+`MODEL_REGISTRY` in `app/config.py` already ships real, current model ids and pricing
+(checked against each provider's official pricing docs) - you shouldn't need to change them,
+just supply the key(s) above. The app fails fast at startup if `LLM_PROVIDER=live` is set
+without the key(s) its configured models need.
 
 ## Configuration
 
@@ -160,13 +166,14 @@ All via environment variables (see `.env.example` for the full list):
 |------|------|
 | Auth | `JWT_SECRET`, `ACCESS_TOKEN_MINUTES`, `REFRESH_TOKEN_DAYS`, `MIN/MAX_PASSWORD_LENGTH` |
 | Storage | `DATABASE_URL`, `VECTOR_STORE_PATH`, `AUTO_CREATE_TABLES` |
-| Quotas | `FREE_TIER_QUOTA`, `FREE_TIER_WINDOW_HOURS`, `FREE_TIER_ALLOW_ESCALATION` |
+| Quotas & cost | `FREE_TIER_QUOTA`, `FREE_TIER_WINDOW_HOURS`, `FREE_TIER_ALLOW_ESCALATION`, `*_TIER_COST_CAP_USD` |
 | Models | `LLM_PROVIDER`, `ANTHROPIC/OPENAI/GOOGLE_API_KEY`, `MAX_PROVIDER_RETRIES` |
 | Embeddings | `EMBEDDINGS_BACKEND`, `EMBEDDINGS_MODEL`, `EMBEDDINGS_DIM` |
 | Grounding | `GROUNDING_FLOOR`, `GROUNDING_STRONG` |
 | Live data | `LIVE_SOURCES_ENABLED`, `LIVE_SOURCES`, `COURTLISTENER_TOKEN`, `GOVINFO_API_KEY` |
-| Security | `SECURITY_HEADERS_ENABLED`, `FORCE_HTTPS`, `CORS_ORIGINS`, rate-limit settings |
-| Email | `EMAIL_BACKEND`, `SMTP_*`, `APP_BASE_URL`, `EMAIL_TOKEN_HOURS` |
+| Security | `SECURITY_HEADERS_ENABLED`, `FORCE_HTTPS`, `CORS_ORIGINS`, `TRUST_PROXY_HEADERS`, rate-limit settings, `REDIS_URL` |
+| Email & verification | `EMAIL_BACKEND`, `SMTP_*`, `APP_BASE_URL`, `EMAIL_TOKEN_HOURS`, `REQUIRE_EMAIL_VERIFICATION` |
+| Billing | `BILLING_STUB_ENABLED` (dev), `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, `STRIPE_PRICE_PLUS/PRO`, `BILLING_SUCCESS/CANCEL_URL` |
 
 ## API reference
 
@@ -184,9 +191,14 @@ All via environment variables (see `.env.example` for the full list):
 | POST | `/chat/ask/stream` | ✓ | Same, streamed as NDJSON status/token/done events |
 | GET | `/chat/conversations` | ✓ | List your conversations |
 | GET | `/chat/conversations/{id}` | ✓ | Full thread with citations |
+| PATCH | `/chat/conversations/{id}` | ✓ | Rename a conversation |
+| DELETE | `/chat/conversations/{id}` | ✓ | Delete a conversation |
 | GET | `/account/export` | ✓ | Download all your data (GDPR/CCPA) |
 | DELETE | `/account/` | ✓ | Delete your account and data |
-| POST | `/billing/upgrade` | ✓ | Dev stub — replace with Stripe |
+| POST | `/billing/upgrade` | ✓ | Dev/demo stub (disabled by default) |
+| POST | `/billing/checkout` | ✓ | Real Stripe Checkout session (needs `STRIPE_*` configured) |
+| POST | `/billing/portal` | ✓ | Stripe customer portal (update card / cancel) |
+| POST | `/billing/webhook` | — | Stripe webhook (signature-verified) |
 | GET | `/meta/sources` | — | What the corpus + live sources are |
 | GET | `/health` | — | Status, provider, embeddings, live sources |
 
@@ -213,7 +225,7 @@ app/
 frontend/index.html  single-page web app (landing + chat + citation viewer)
 scripts/             ingest_courtlistener.py
 alembic/             database migrations
-tests/               39 tests across rag, pipeline, providers, api, account, live sources
+tests/               67 tests across rag, pipeline, providers, api, account, live sources, billing, ratelimit
 Dockerfile · docker-compose.yml · Procfile · render.yaml · start.sh · .github/workflows/ci.yml
 ```
 

@@ -54,3 +54,28 @@ def test_expanded_corpus_new_amendments():
     assert r.retrieve("right to keep and bear arms", k=1)[0].id == "usconst-amend-2"
     assert r.retrieve("cruel and unusual punishment", k=1)[0].id == "usconst-amend-8"
     assert r.retrieve("women's right to vote", k=1)[0].id == "usconst-amend-19"
+
+
+def test_append_index_merges_instead_of_replacing():
+    """append_index (used by --append in the ingestion script) must add to whatever's
+    already in the store, not wipe it - this was previously broken: running the
+    ingestion script a second time with --append silently discarded the seed corpus
+    and any prior ingestion run."""
+    from app.rag.store import Record
+    r = _fresh()
+    before = len(r.store)
+    new_doc = Record(id="test-new-doc", text="A brand new ingested opinion about widgets.",
+                     citation="Test v. Widget", source_id="test/1",
+                     source_url="https://example.com/1", effective_date="2026-01-01")
+    r.append_index([new_doc])
+    assert len(r.store) == before + 1
+    assert r.retrieve("First Amendment freedom of speech", k=1)[0].id == "usconst-amend-1"
+
+    # Re-ingesting the same id must update in place, not duplicate.
+    updated = Record(id="test-new-doc", text="An updated version of the same opinion.",
+                     citation="Test v. Widget", source_id="test/1",
+                     source_url="https://example.com/1", effective_date="2026-02-01")
+    r.append_index([updated])
+    assert len(r.store) == before + 1
+    match = [rec for rec in r.store.records if rec.id == "test-new-doc"][0]
+    assert "updated version" in match.text

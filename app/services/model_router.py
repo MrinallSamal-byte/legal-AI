@@ -5,12 +5,18 @@ from ..config import MODEL_REGISTRY, TIERS, settings
 
 
 def pick_model(tier_name: str, task: str = "answer", preference: str | None = None) -> str:
+    """Preference only ever affects the ANSWER model. The verifier must never be
+    swapped to the user's chosen model - if it were, a user picking a model would make
+    the verifier check the drafter's own output with the same model, defeating the
+    independent-verification guarantee the whole product is built on."""
     tier = TIERS[tier_name]
+    if task == "verify":
+        return tier.verifier_model
     if tier.allow_model_choice and preference:
         spec = MODEL_REGISTRY.get(preference)
         if spec and spec.tier_label == "premium":
             return preference
-    return tier.verifier_model if task == "verify" else tier.default_model
+    return tier.default_model
 
 
 def escalate(tier_name: str, current_key: str) -> str | None:

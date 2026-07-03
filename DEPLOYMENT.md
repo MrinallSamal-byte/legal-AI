@@ -3,6 +3,22 @@
 Lexa is production-structured: migrations, security headers, a gunicorn entrypoint, and
 deploy manifests are included. This guide covers the steps to go live.
 
+## Local development requires Python 3.11
+
+The Docker image and CI both use `python:3.11-slim` / `python-version: "3.11"` - match that
+locally too. On a newer system Python (3.13/3.14), `pip install -r requirements.txt` can
+fail outright: `numpy==1.26.4` has no prebuilt wheel for very new CPython versions and
+nothing to compile it with unless you have a C toolchain installed. Install 3.11 side by
+side (it won't touch your system default) and use it just for this project:
+
+```bash
+# Windows: winget install --id Python.Python.3.11 -e
+# then create the venv with that specific version:
+py -3.11 -m venv .venv
+.venv\Scripts\activate
+pip install -r requirements.txt
+```
+
 ## What's in the box
 
 - `Dockerfile` + `docker-compose.yml` — container deploy (app + Postgres).
@@ -34,7 +50,35 @@ LIVE_SOURCES_ENABLED=true
 LIVE_SOURCES=federal_register,courtlistener
 ```
 
-Also set current model ids in `app/config.py` `MODEL_REGISTRY` (the shipped ids are placeholders).
+`MODEL_REGISTRY` in `app/config.py` now ships real, current model ids (checked against each
+provider's official pricing docs) - just add your keys above; no id changes needed unless a
+provider ships a new generation. The app also now fails fast at startup if `LLM_PROVIDER=live`
+is set without the key(s) its configured models need.
+
+To enable real billing (Stripe):
+
+```
+STRIPE_SECRET_KEY=sk_live_...
+STRIPE_WEBHOOK_SECRET=whsec_...
+STRIPE_PRICE_PLUS=price_...       # from your Stripe product/price setup
+STRIPE_PRICE_PRO=price_...
+BILLING_SUCCESS_URL=https://your-domain/app?upgraded=1
+BILLING_CANCEL_URL=https://your-domain/app
+```
+
+Register `https://your-domain/billing/webhook` as a webhook endpoint in the Stripe dashboard
+(events: `checkout.session.completed`, `customer.subscription.updated`,
+`customer.subscription.deleted`). `/billing/upgrade` (the old no-payment dev stub) stays
+disabled by default regardless (`BILLING_STUB_ENABLED=false`).
+
+To share rate limiting across more than one worker/instance:
+
+```
+REDIS_URL=redis://your-redis-host:6379/0
+```
+
+Left unset, the rate limiter is in-memory and per-process - fine for one instance, not for
+the `WEB_CONCURRENCY=2` gunicorn default this project ships.
 
 ## Option A — Render (one click-ish)
 
@@ -62,46 +106,22 @@ Postgres add-on, set the env vars above, and deploy.
 
 ## Pre-launch checklist (still on you)
 
-- [ ] Real model API key(s) set; `MODEL_REGISTRY` ids updated to current models.
-- [ ] A real, licensed/lawful legal corpus ingested (the bundled corpus is small);
-      run `scripts/ingest_courtlistener.py` and/or enable live sources.
-- [ ] Switch billing from the dev stub to Stripe (Checkout + webhook).
+- [ ] Real model API key(s) set (model ids and pricing in `MODEL_REGISTRY` are already
+      current - just supply keys).
+- [ ] Expand the corpus further for your jurisdiction(s) - the ingestion pipeline works
+      (`scripts/ingest_courtlistener.py`) and has already added real case law, but run more
+      queries/pages for your actual launch coverage, and/or enable live sources.
+- [ ] Create your Stripe products/prices and set `STRIPE_*` env vars (the checkout/portal/
+      webhook code is done - see above).
 - [ ] `EMBEDDINGS_BACKEND=sentence_transformers` (or a provider) for quality retrieval.
-- [ ] Move the in-memory rate limiter to Redis if running multiple workers/instances.
+- [ ] Set `REDIS_URL` if running multiple workers/instances (the code supports it; only the
+      Redis instance itself is on you).
+- [ ] Consider turning on `REQUIRE_EMAIL_VERIFICATION` once `EMAIL_BACKEND=smtp` is actually
+      delivering mail.
 - [ ] Legal/compliance review of disclaimers, data handling, and unauthorized-practice
-      boundaries for your jurisdictions.
+      boundaries for your jurisdictions. **This is not something any automated tool,
+      including this one, can do for you - it requires an actual licensed attorney.**
 - [ ] Put a real secret manager in front of env vars; rotate `JWT_SECRET`.
-
-## Push to a new GitHub repo
-
-The folder is already a git repo, but `origin` points at an unrelated project
-(`Idea-Validater`). Point it at a fresh repo and push, from your machine where your GitHub
-login works.
-
-**1. Create an empty repo** named e.g. `lexa` on GitHub (no README/.gitignore so it doesn't
-conflict) — or use the GitHub CLI in step 2.
-
-**2a. Web-created repo** — repoint origin and push:
-
-```bash
-cd "C:\Users\Mrinall Samal\Claude\Projects\legal ai"
-git remote remove origin
-git remote add origin https://github.com/MrinallSamal-byte/lexa.git
-git add -A
-git commit -m "Production-ready: hardening, live gov sources, deploy manifests, UI"
-git branch -M main
-git push -u origin main
-```
-
-**2b. Or with the GitHub CLI** (creates the repo and pushes in one go):
-
-```bash
-cd "C:\Users\Mrinall Samal\Claude\Projects\legal ai"
-git add -A
-git commit -m "Production-ready: hardening, live gov sources, deploy manifests, UI"
-gh repo create lexa --private --source . --remote origin --push
-```
-
-> `.env`, `*.db`, the vector store, and caches are git-ignored, so no secrets or local data
-> get committed. Double-check with `git status` before pushing.
+- [ ] Move refresh tokens out of `localStorage` (httpOnly+SameSite cookie) before public
+      launch - still open, see AUDIT.md S3.
 

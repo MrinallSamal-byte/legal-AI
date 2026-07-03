@@ -65,6 +65,40 @@ class Settings(BaseSettings):
     grounding_strong: float = 0.30   # at/above this -> grounded on score alone
     free_tier_allow_escalation: bool = False
 
+    # /billing/upgrade has no payment gate - it just sets the tier directly. Off by
+    # default so a real deploy can't be upgraded for free by accident; flip on only
+    # for local dev/demo use until Stripe (or another processor) is wired up.
+    billing_stub_enabled: bool = False
+
+    # --- Stripe (real billing) ---
+    stripe_secret_key: str = ""
+    stripe_webhook_secret: str = ""
+    stripe_price_plus: str = ""
+    stripe_price_pro: str = ""
+    # Where Stripe Checkout sends the user back to after success/cancel.
+    billing_success_url: str = "http://localhost:8000/app?upgraded=1"
+    billing_cancel_url: str = "http://localhost:8000/app"
+
+    # --- per-user daily spend caps (independent of the request-count quota) ---
+    free_tier_cost_cap_usd: float = 0.50
+    plus_tier_cost_cap_usd: float = 10.0
+    pro_tier_cost_cap_usd: float = 50.0
+
+    # Require a verified email before /chat/ask works. Off by default so local dev/demo
+    # (console email backend) isn't blocked; turn on once EMAIL_BACKEND=smtp actually
+    # delivers verification links.
+    require_email_verification: bool = False
+
+    # Trust the X-Forwarded-For header for rate limiting / client IP. Only enable this if
+    # you're deployed behind a reverse proxy that overwrites (not just appends to) this
+    # header - otherwise any client can spoof it and get a fresh rate-limit bucket per request.
+    trust_proxy_headers: bool = False
+
+    # Redis-backed rate limiter (shared across processes/instances). Falls back to the
+    # in-memory limiter if unset - fine for a single dev process, not for production with
+    # more than one worker/instance (see app/ratelimit.py).
+    redis_url: str = ""
+
     @property
     def cors_list(self) -> list[str]:
         return [o.strip() for o in self.cors_origins.split(",") if o.strip()]
@@ -84,12 +118,15 @@ class ModelSpec:
     tier_label: str
 
 
+# Real, callable model ids (checked against each provider's official pricing docs - not
+# placeholders). Update these if a provider ships a new generation; input_cost/output_cost
+# are USD per 1M tokens and feed the cost estimate + spend-cap checks directly, so keep them
+# in sync with reality rather than approximating.
 MODEL_REGISTRY: dict[str, ModelSpec] = {
-    "oss-flash": ModelSpec("oss-flash", "google",    "gemini-flash-class",   0.10, 0.40, 1_000_000, "cheap"),
-    "oss-local": ModelSpec("oss-local", "oss",       "open-source-reasoner", 0.0,  0.0,    128_000, "cheap"),
-    "mid":       ModelSpec("mid",       "openai",    "gpt-mid-class",        1.00, 4.00,    200_000, "mid"),
-    "premium-a": ModelSpec("premium-a", "anthropic", "opus-class",           5.00, 25.0,    200_000, "premium"),
-    "premium-o": ModelSpec("premium-o", "openai",    "gpt-premium-class",    5.00, 20.0,    400_000, "premium"),
+    "oss-flash": ModelSpec("oss-flash", "google",    "gemini-2.5-flash-lite", 0.10, 0.40, 1_000_000, "cheap"),
+    "mid":       ModelSpec("mid",       "openai",    "gpt-5.4-mini",          0.75, 4.50,   400_000, "mid"),
+    "premium-a": ModelSpec("premium-a", "anthropic", "claude-opus-4-8",       5.00, 25.0, 1_000_000, "premium"),
+    "premium-o": ModelSpec("premium-o", "openai",    "gpt-5.5",               5.00, 30.0,   400_000, "premium"),
 }
 
 
@@ -101,11 +138,15 @@ class TierPolicy:
     default_model: str
     verifier_model: str
     allow_model_choice: bool
+    cost_cap_usd: float  # per-window spend cap, independent of the request-count quota
 
 
 TIERS: dict[str, TierPolicy] = {
     "free": TierPolicy("free", settings.free_tier_quota, settings.free_tier_window_hours,
-                       "oss-flash", "oss-flash", allow_model_choice=False),
-    "plus": TierPolicy("plus", 100, 24, "mid", "premium-a", allow_model_choice=False),
-    "pro":  TierPolicy("pro", -1, 24, "premium-a", "premium-o", allow_model_choice=True),
+                       "oss-flash", "oss-flash", allow_model_choice=False,
+                       cost_cap_usd=settings.free_tier_cost_cap_usd),
+    "plus": TierPolicy("plus", 100, 24, "mid", "premium-a", allow_model_choice=False,
+                       cost_cap_usd=settings.plus_tier_cost_cap_usd),
+    "pro":  TierPolicy("pro", -1, 24, "premium-a", "premium-o", allow_model_choice=True,
+                       cost_cap_usd=settings.pro_tier_cost_cap_usd),
 }

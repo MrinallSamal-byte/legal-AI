@@ -9,7 +9,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from .config import settings
+from .config import MODEL_REGISTRY, TIERS, settings
 from .db import init_db
 from .logging_config import configure_logging, get_logger
 from .ratelimit import rate_limit
@@ -20,6 +20,31 @@ configure_logging()
 log = get_logger("lexa")
 
 FRONTEND_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "frontend")
+
+_KEY_SETTING = {"anthropic": "anthropic_api_key", "openai": "openai_api_key", "google": "google_api_key"}
+
+
+def _validate_startup_config() -> None:
+    """Fail fast on misconfiguration that would otherwise only surface on the first real
+    request (or, worse, never - like emails silently not being sent)."""
+    if settings.llm_provider == "live":
+        used_providers = {MODEL_REGISTRY[k].provider
+                          for t in TIERS.values() for k in (t.default_model, t.verifier_model)}
+        missing = [_KEY_SETTING[p] for p in used_providers
+                  if p in _KEY_SETTING and not getattr(settings, _KEY_SETTING[p])]
+        if missing:
+            raise RuntimeError(
+                f"LLM_PROVIDER=live but required API key(s) not set: {', '.join(k.upper() for k in missing)}. "
+                "Set them (or switch LLM_PROVIDER back to mock) before starting.")
+    if settings.email_backend == "console" and settings.force_https:
+        log.warning("email backend is 'console' in what looks like a production config "
+                    "(FORCE_HTTPS=true) - verification and password-reset links will only "
+                    "be written to the server log, never actually emailed to users. Set "
+                    "EMAIL_BACKEND=smtp with real SMTP_* settings to fix this.",
+                    extra={"extra_fields": {"email_backend": settings.email_backend}})
+
+
+_validate_startup_config()
 
 
 @asynccontextmanager
@@ -84,6 +109,15 @@ app.include_router(meta.router, dependencies=_rl)
 if os.path.isdir(FRONTEND_DIR):
     @app.get("/", include_in_schema=False)
     def index():
+        return FileResponse(os.path.join(FRONTEND_DIR, "index.html"))
+
+    # The emailed verification / password-reset links point at these two
+    # paths (see routers/auth.py). They need to serve the same SPA shell as
+    # "/" - the frontend JS reads the ?token= param on load and shows the
+    # right flow. Without these routes the links 404.
+    @app.get("/verify", include_in_schema=False)
+    @app.get("/reset", include_in_schema=False)
+    def auth_landing():
         return FileResponse(os.path.join(FRONTEND_DIR, "index.html"))
 
     app.mount("/app", StaticFiles(directory=FRONTEND_DIR, html=True), name="frontend")

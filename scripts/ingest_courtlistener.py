@@ -33,6 +33,10 @@ def _clean(html: str) -> str:
 
 
 def fetch_opinions(query: str | None, court: str | None, pages: int) -> list[Record]:
+    """The v4 search API returns opinion CLUSTERS: each item in `results` has cluster-level
+    fields (caseName, dateFiled, cluster_id) plus a nested `opinions` list, one entry per
+    sub-opinion (majority/dissent/etc.), each with its own `id` and `snippet` - there is no
+    top-level `id`/`snippet` on the cluster itself."""
     headers = {"Authorization": f"Token {settings.courtlistener_token}"} if settings.courtlistener_token else {}
     records: list[Record] = []
     params = {"type": "o", "order_by": "score desc"}
@@ -47,28 +51,39 @@ def fetch_opinions(query: str | None, court: str | None, pages: int) -> list[Rec
             r.raise_for_status()
             data = r.json()
             for item in data.get("results", []):
-                op_id = item.get("id")
-                cluster = item.get("cluster_id") or op_id
-                # Fetch full opinion text.
-                text = ""
-                try:
-                    od = client.get(f"{BASE}/opinions/{op_id}/").json()
-                    text = _clean(od.get("plain_text") or od.get("html") or od.get("html_lawbox") or "")
-                except Exception:  # noqa: BLE001
-                    text = _clean(item.get("snippet", ""))
-                if not text:
-                    continue
-                case = item.get("caseName") or item.get("caseNameShort") or f"Opinion {op_id}"
+                cluster = item.get("cluster_id")
+                case = item.get("caseName") or item.get("caseNameShort") or f"Cluster {cluster}"
                 date = (item.get("dateFiled") or "")[:10] or "unknown"
                 cite = item.get("citation") or case
-                records.append(Record(
-                    id=f"cl-{op_id}",
-                    text=text[:8000],  # cap; retriever chunks it
-                    citation=f"{case}" + (f", {cite[0] if isinstance(cite, list) and cite else cite}" if cite else ""),
-                    source_id=f"courtlistener/opinion/{op_id}",
-                    source_url=f"https://www.courtlistener.com/opinion/{cluster}/",
-                    effective_date=date,
-                ))
+                cite_str = f"{case}" + (f", {cite[0] if isinstance(cite, list) and cite else cite}" if cite else "")
+                for sub in item.get("opinions", []):
+                    op_id = sub.get("id")
+                    if op_id is None:
+                        continue
+                    text = ""
+                    try:
+                        # The opinion detail endpoint requires COURTLISTENER_TOKEN - without
+                        # one it 401s (still valid JSON, so this must raise explicitly or the
+                        # empty body would be mistaken for "no full text" and never fall back).
+                        od_resp = client.get(f"{BASE}/opinions/{op_id}/")
+                        od_resp.raise_for_status()
+                        od = od_resp.json()
+                        text = _clean(od.get("plain_text") or od.get("html") or od.get("html_lawbox") or "")
+                    except Exception:  # noqa: BLE001
+                        pass
+                    if not text:
+                        # Fall back to the (shorter, excerpted) search-result snippet.
+                        text = _clean(sub.get("snippet", ""))
+                    if not text:
+                        continue
+                    records.append(Record(
+                        id=f"cl-{op_id}",
+                        text=text[:8000],  # cap; retriever chunks it
+                        citation=cite_str,
+                        source_id=f"courtlistener/opinion/{op_id}",
+                        source_url=f"https://www.courtlistener.com/opinion/{cluster}/",
+                        effective_date=date,
+                    ))
             params["cursor"] = data.get("next") and httpx.URL(data["next"]).params.get("cursor")
             if not params.get("cursor"):
                 break
@@ -92,11 +107,15 @@ def main() -> None:
         return
 
     r = Retriever()
-    from app.rag.corpus import SEED_DOCS
-    existing_docs = SEED_DOCS if not args.append else []
-    # Rebuild from seed + new (simple + deterministic). For large corpora, switch to an
-    # incremental store (pgvector) and append instead of rebuild.
-    total = r.build_index(existing_docs + new_records)
+    if args.append:
+        r.ensure_seeded()  # so the first --append run merges against the seed corpus, not nothing
+        total = r.append_index(new_records)
+    else:
+        from app.rag.corpus import SEED_DOCS
+        # Deterministic full rebuild from seed + this run's results. For large corpora,
+        # switch to an incremental store (pgvector) - or use --append, which merges
+        # instead of replacing.
+        total = r.build_index(SEED_DOCS + new_records)
     print(f"Index now holds {total} chunks at {settings.vector_store_path}.")
 
 

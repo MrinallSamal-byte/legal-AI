@@ -63,7 +63,7 @@ class Retriever:
     def is_empty(self) -> bool:
         return len(self.store) == 0
 
-    def build_index(self, docs: list[Record]) -> int:
+    def _prepare(self, docs: list[Record]) -> tuple[np.ndarray, list[Record]]:
         """Chunk, then embed each chunk enriched with its citation + topical keywords so
         natural-language questions retrieve the right provision. The stored/displayed text
         stays the verbatim passage."""
@@ -79,8 +79,21 @@ class Retriever:
                                       effective_date=d.effective_date, keywords=kw))
                 embed_texts.append(f"{d.citation}. {kw}. {ch}")
         vectors = self.embedder.embed(embed_texts)
+        return vectors, records
+
+    def build_index(self, docs: list[Record]) -> int:
+        """Replace the whole store with these docs (chunked + embedded)."""
+        vectors, records = self._prepare(docs)
         self.store.replace(vectors, records)
         return len(records)
+
+    def append_index(self, docs: list[Record]) -> int:
+        """Merge these docs into whatever's already in the store (e.g. from a prior
+        ingestion run), instead of replacing it. A doc whose id was already indexed is
+        updated in place rather than duplicated."""
+        vectors, records = self._prepare(docs)
+        self.store.append(vectors, records)
+        return len(self.store)
 
     def ensure_seeded(self) -> None:
         if self.is_empty():
@@ -102,7 +115,11 @@ class Retriever:
                       client=None) -> list[GroundedFact]:
         """Fetch from real-time government/public legal APIs, embed on the fly, and rank
         against the question. Returns [] if live sources are disabled. Per-source failures
-        are caught so one flaky API never breaks the answer."""
+        are caught so one flaky API never breaks the answer. Every (source, query) pair is
+        fired concurrently - run sequentially this can be up to source_count x query_count
+        blocking HTTP round-trips (e.g. 3 sources x 3 queries = 9) added to every answer's
+        latency; in parallel it costs about one round-trip."""
+        from concurrent.futures import ThreadPoolExecutor
         from .live_sources import enabled_source_names, get_live_sources
         if not enabled_source_names():
             return []
@@ -110,19 +127,16 @@ class Retriever:
         own = client is None
         c = client or httpx.Client(timeout=settings.request_timeout_seconds)
         try:
-            docs, seen = [], set()
             qs = [question, *(queries or [])][:3]
-            for src in get_live_sources(c):
-                for q in qs:
-                    try:
-                        for d in src.search(q, settings.live_results_per_source):
-                            if d.id not in seen:
-                                seen.add(d.id)
-                                docs.append(d)
-                    except Exception as e:  # noqa: BLE001
-                        from ..logging_config import get_logger
-                        get_logger("lexa.live").warning("live source failed", extra={
-                            "extra_fields": {"source": getattr(src, "name", "?"), "error": str(e)}})
+            sources = get_live_sources(c)
+            tasks = [(src, q) for src in sources for q in qs]
+            docs, seen = [], set()
+            with ThreadPoolExecutor(max_workers=max(1, len(tasks))) as pool:
+                for result in pool.map(lambda t: self._safe_search(*t), tasks):
+                    for d in result:
+                        if d.id not in seen:
+                            seen.add(d.id)
+                            docs.append(d)
             if not docs:
                 return []
             qvec = self.embedder.embed([question])[0].astype(np.float32)
@@ -138,6 +152,16 @@ class Retriever:
         finally:
             if own:
                 c.close()
+
+    @staticmethod
+    def _safe_search(src, query: str):
+        try:
+            return src.search(query, settings.live_results_per_source)
+        except Exception as e:  # noqa: BLE001
+            from ..logging_config import get_logger
+            get_logger("lexa.live").warning("live source failed", extra={
+                "extra_fields": {"source": getattr(src, "name", "?"), "error": str(e)}})
+            return []
 
 
 _retriever: Retriever | None = None

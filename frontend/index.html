@@ -148,8 +148,14 @@
   .lbl-mini{font-size:11px;letter-spacing:.1em;text-transform:uppercase;color:var(--muted);padding:0 6px}
   .convos{flex:1;overflow:auto;display:flex;flex-direction:column;gap:4px}
   .convo{font-size:13.5px;color:var(--ink2);padding:9px 11px;border-radius:9px;cursor:pointer;
-         white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+         display:flex;align-items:center;gap:6px}
   .convo:hover,.convo.active{background:var(--surface);color:var(--ink)}
+  .convo .t{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .convo .ca{opacity:0;display:flex;gap:2px;flex-shrink:0;transition:.12s}
+  .convo:hover .ca{opacity:1}
+  .convo .ca button{background:none;border:none;color:var(--muted);font-size:12.5px;
+                    padding:3px 5px;border-radius:6px;line-height:1}
+  .convo .ca button:hover{color:var(--ink);background:var(--bg2)}
   .side-foot{display:flex;flex-direction:column;gap:6px;border-top:1px solid var(--line);padding-top:14px}
   .linkbtn{background:none;border:none;color:var(--muted);font-size:12.5px;text-align:left;padding:5px 6px;border-radius:7px}
   .linkbtn:hover{color:var(--ink);background:var(--surface)}
@@ -556,6 +562,7 @@
       <label>Password</label><input id="li_pw" type="password" placeholder="••••••••" />
       <button class="btn btn-primary" onclick="doLogin()">Log in</button>
       <div class="err" id="li_err"></div>
+      <div class="switch" style="margin-bottom:-2px"><a onclick="swapAuth('forgot')">Forgot password?</a></div>
       <div class="switch">New here? <a onclick="swapAuth('signup')">Create an account</a></div>
     </div>
     <div id="signupForm" class="hidden">
@@ -577,6 +584,21 @@
       <div class="switch">Already have an account? <a onclick="swapAuth('login')">Log in</a></div>
       <div class="legal">By creating an account you acknowledge Lexa gives general legal
         information, not legal advice.</div>
+    </div>
+    <div id="forgotForm" class="hidden">
+      <h2 class="serif">Reset your password</h2>
+      <div class="sub">Enter your email and we'll send a link to set a new one.</div>
+      <label>Email</label><input id="fp_email" type="email" placeholder="you@example.com" />
+      <button class="btn btn-primary" onclick="doForgotPassword()">Send reset link</button>
+      <div class="err" id="fp_err"></div>
+      <div class="switch">Remembered it? <a onclick="swapAuth('login')">Log in</a></div>
+    </div>
+    <div id="resetForm" class="hidden">
+      <h2 class="serif">Set a new password</h2>
+      <div class="sub">Choose a new password for your account.</div>
+      <label>New password</label><input id="rp_pw" type="password" placeholder="letters + numbers, 8+ chars" />
+      <button class="btn btn-primary" onclick="doResetPassword()">Set new password</button>
+      <div class="err" id="rp_err"></div>
     </div>
   </div>
 </div>
@@ -604,6 +626,18 @@
   <section class="main">
     <div class="topbar">
       <div class="t">Legal research</div>
+      <div class="modelsel" id="jurWrap">
+        <span>Jurisdiction</span>
+        <select id="jurSel" title="Override jurisdiction for this question only">
+          <option value="">Account default</option>
+          <option value="US">US — Federal</option>
+          <option value="US-CA">US — California</option>
+          <option value="US-NY">US — New York</option>
+          <option value="US-TX">US — Texas</option>
+          <option value="UK">United Kingdom</option>
+          <option value="IN">India</option>
+        </select>
+      </div>
       <div class="modelsel" id="modelWrap">
         <span>Model</span>
         <select id="modelSel" title="Premium model (Pro plan)">
@@ -651,7 +685,7 @@
 <script>
 const API="";
 let state={access:null,refresh:null,me:null};
-let currentConvo=null, citeStore={}, msgCounter=0;
+let currentConvo=null, citeStore={}, msgCounter=0, resetToken=null;
 
 // tokens
 function saveTokens(t){state.access=t.access_token;state.refresh=t.refresh_token;localStorage.setItem("lexa_tok",JSON.stringify(t));}
@@ -679,6 +713,8 @@ function closeAuth(){document.getElementById("authScrim").classList.remove("open
 function swapAuth(which){
   document.getElementById("loginForm").classList.toggle("hidden",which!=="login");
   document.getElementById("signupForm").classList.toggle("hidden",which!=="signup");
+  document.getElementById("forgotForm").classList.toggle("hidden",which!=="forgot");
+  document.getElementById("resetForm").classList.toggle("hidden",which!=="reset");
 }
 
 async function doSignup(){
@@ -696,6 +732,23 @@ async function doLogin(){
   saveTokens(d);await boot();
 }
 async function doLogout(){try{await api("/auth/logout",{method:"POST"});}catch(e){}clearTokens();showLanding();}
+async function doForgotPassword(){
+  const email=fp_email.value.trim();
+  const err=document.getElementById("fp_err");err.textContent="";err.style.color="var(--bad)";
+  try{
+    await fetch(API+"/auth/request-password-reset",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({email})});
+    err.style.color="var(--good)";err.textContent="If that email exists, a reset link is on its way.";
+  }catch(e){err.textContent="Something went wrong. Try again.";}
+}
+async function doResetPassword(){
+  const password=rp_pw.value;
+  const err=document.getElementById("rp_err");err.textContent="";
+  if(!resetToken){err.textContent="Missing or invalid reset link.";return;}
+  const r=await fetch(API+"/auth/reset-password",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({token:resetToken,new_password:password})});
+  const d=await r.json();
+  if(!r.ok){err.textContent=d.detail||"Reset failed. The link may have expired.";return;}
+  resetToken=null;openAuth("login");toast("Password updated — log in with your new password.");
+}
 
 async function boot(){
   const r=await api("/auth/me");if(!r.ok){clearTokens();showLanding();return;}
@@ -725,7 +778,30 @@ function setUsage(used,limit){
 async function loadConvos(){
   const r=await api("/chat/conversations");if(!r.ok)return;
   const rows=await r.json();const el=document.getElementById("convos");el.innerHTML="";
-  rows.forEach(c=>{const d=document.createElement("div");d.className="convo";d.textContent=c.title;d.onclick=()=>openConvo(c.id,d);el.appendChild(d);});
+  rows.forEach(c=>{
+    const d=document.createElement("div");d.className="convo";
+    const t=document.createElement("span");t.className="t";t.textContent=c.title;
+    t.onclick=()=>openConvo(c.id,d);
+    const ca=document.createElement("span");ca.className="ca";
+    const rb=document.createElement("button");rb.textContent="✎";rb.title="Rename";
+    rb.onclick=(e)=>{e.stopPropagation();renameConvo(c.id,t);};
+    const xb=document.createElement("button");xb.textContent="×";xb.title="Delete";
+    xb.onclick=(e)=>{e.stopPropagation();deleteConvo(c.id,d);};
+    ca.appendChild(rb);ca.appendChild(xb);
+    d.appendChild(t);d.appendChild(ca);el.appendChild(d);
+  });
+}
+async function renameConvo(cid,titleEl){
+  const next=prompt("Rename conversation:",titleEl.textContent);
+  if(next==null)return;
+  const title=next.trim();if(!title)return;
+  const r=await api("/chat/conversations/"+cid,{method:"PATCH",body:JSON.stringify({title})});
+  if(r.ok)titleEl.textContent=title;else toast("Rename failed.");
+}
+async function deleteConvo(cid,rowEl){
+  if(!confirm("Delete this conversation? This can't be undone."))return;
+  const r=await api("/chat/conversations/"+cid,{method:"DELETE"});
+  if(r.ok){rowEl.remove();if(currentConvo===cid)newChat();}else toast("Delete failed.");
 }
 async function openConvo(cid,el){
   const r=await api("/chat/conversations/"+cid);if(!r.ok)return;const d=await r.json();currentConvo=cid;
@@ -780,7 +856,8 @@ async function ask(){
   try{
     const resp=await fetch(API+"/chat/ask/stream",{method:"POST",
       headers:{"Content-Type":"application/json","Authorization":"Bearer "+state.access},
-      body:JSON.stringify({question:qv,model_preference:document.getElementById("modelSel").value||null,conversation_id:currentConvo})});
+      body:JSON.stringify({question:qv,model_preference:document.getElementById("modelSel").value||null,
+        jurisdiction:document.getElementById("jurSel").value||null,conversation_id:currentConvo})});
     if(!resp.ok){
       let detail="Error";try{detail=(await resp.json()).detail||detail;}catch(e){}
       content.innerHTML=`<span style="color:var(--warn)">${esc(detail)}</span>`;
@@ -797,6 +874,7 @@ async function ask(){
         const line=buf.slice(0,nl).trim();buf=buf.slice(nl+1);if(!line)continue;
         const ev=JSON.parse(line);
         if(ev.type==="status")stEl.textContent=ev.label||ev.stage;
+        else if(ev.type==="token_reset"){answer="";ansEl.innerHTML="";}
         else if(ev.type==="token"){answer+=ev.text;ansEl.innerHTML=esc(answer).replace(/\n/g,"<br>");document.getElementById("thread").scrollTop=1e9;}
         else if(ev.type==="done")done=ev;
         else if(ev.type==="error"){content.innerHTML=`<span style="color:var(--bad)">${esc(ev.detail||"Error")}</span>`;}
@@ -825,11 +903,33 @@ function openCite(msgId,idx){
 }
 function closeCite(){document.getElementById("drawer").classList.remove("open");document.getElementById("dscrim").classList.remove("open");}
 
-async function upgrade(){const r=await api("/billing/upgrade",{method:"POST",body:JSON.stringify({tier:"pro"})});if(r.ok){toast("Upgraded to Pro (demo).");await boot();}}
+async function upgrade(){
+  const cr=await api("/billing/checkout",{method:"POST",body:JSON.stringify({tier:"pro"})});
+  if(cr.ok){const d=await cr.json();location.href=d.checkout_url;return;}
+  // Real billing isn't configured (Stripe keys unset) - fall back to the dev/demo stub.
+  const r=await api("/billing/upgrade",{method:"POST",body:JSON.stringify({tier:"pro"})});
+  if(r.ok){toast("Upgraded to Pro (demo).");await boot();return;}
+  let detail="Upgrades aren't available yet.";try{detail=(await r.json()).detail||detail;}catch(e){}
+  toast(detail);
+}
 function toast(m){const t=document.createElement("div");t.className="toast";t.textContent=m;document.body.appendChild(t);setTimeout(()=>t.remove(),3000);}
 
 document.addEventListener("keydown",e=>{if(e.key==="Escape"){closeCite();closeAuth();}});
-(function(){if(loadTokens())boot();else showLanding();})();
+async function handleAuthLanding(){
+  const path=location.pathname;const token=new URLSearchParams(location.search).get("token");
+  if(path==="/verify"&&token){
+    history.replaceState(null,"","/");
+    let ok=false;try{const r=await fetch(API+"/auth/verify-email",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({token})});ok=r.ok;}catch(e){}
+    if(loadTokens()){await boot();}else{showLanding();openAuth("login");}
+    toast(ok?"Email verified.":"That verification link is invalid or expired.");
+    return true;
+  }
+  if(path==="/reset"&&token){
+    history.replaceState(null,"","/");resetToken=token;showLanding();openAuth("reset");return true;
+  }
+  return false;
+}
+(async function(){if(await handleAuthLanding())return;if(loadTokens())boot();else showLanding();})();
 </script>
 </body>
 </html>

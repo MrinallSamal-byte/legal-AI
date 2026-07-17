@@ -4,3 +4,4 @@
 - 2026-07-11: Took a moment to plan the next small improvement instead of rushing in.
 - 2026-07-14: Re-read the README to refresh context; the setup flow still makes sense.
 - 2026-07-15: Spent a few minutes thinking about how to make the docs easier to skim.
+- 2026-07-17: Double-checked a few assumptions in the docs and left a note to verify them.

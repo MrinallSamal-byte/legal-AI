@@ -7,3 +7,4 @@
 - 2026-07-17: Double-checked a few assumptions in the docs and left a note to verify them.
 - 2026-07-21: Skimmed the project layout after a short break and listed the next small tasks.
 - 2026-07-28: Small progress note: narrowed the next change down to a single file.
+- 2026-07-31: Revisited an old note and confirmed it is still relevant.

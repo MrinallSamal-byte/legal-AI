@@ -9,3 +9,4 @@
 - 2026-07-28: Small progress note: narrowed the next change down to a single file.
 - 2026-07-31: Revisited an old note and confirmed it is still relevant.
 - 2026-08-01: Checked for leftover placeholders in the notes and flagged two for later.
+- 2026-08-03: Short session today: reviewed pending tweaks and kept the scope small.
